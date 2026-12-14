@@ -22,6 +22,14 @@ AUTOMATION = '0x3ec2e05000c0cf305ab5664391f888e92f12a23a'
 AUTO_EXIT = '0x14af659621ea6b882b966ce07010dada722309cf'
 NPM = '0x4857db576ee0e45f10525ec59527bfd10beec60b'
 PREVIOUS_FACTORY = '0xa0389a0943e602832f1c2b8a33a3c5672eef5ea6'
+# Canonical deterministic deployment proxy forge broadcasts CREATE2 through.
+CREATE2_PROXY = '0x4e59b44847b379578588920ca78fbf26c0b4956c'
+
+
+def create2_address(proxy, salt_hex, initcode_hex):
+    init_hash = keccak('0x' + initcode_hex)
+    packed = '0xff' + proxy[2:] + salt_hex + init_hash[2:]
+    return '0x' + keccak(packed)[-40:]
 
 
 def calldata(signature, *args):
@@ -138,7 +146,27 @@ def verify_code_identity(repo_root, rpc, creations, block):
             raise SystemExit(f'Creation transaction not found on chain for {name}.')
         tx_input = onchain_tx['input'].removeprefix('0x').lower()
         if creation.get('transactionType') == 'CREATE2':
-            tx_input = tx_input[64:]  # strip the deterministic proxy's 32-byte salt
+            # Bind the creation to the deployed address: the transaction must target
+            # the expected proxy, and CREATE2(proxy, salt, initcode) must derive it.
+            if (onchain_tx.get('to') or '').lower() != CREATE2_PROXY:
+                raise SystemExit(
+                    f"CREATE2 creation for {name} targets {onchain_tx.get('to')}, "
+                    f"not the deterministic deployment proxy {CREATE2_PROXY}. Aborting handoff."
+                )
+            salt, tx_input = tx_input[:64], tx_input[64:]
+            derived = create2_address(CREATE2_PROXY, salt, tx_input)
+            if derived.lower() != creation['address'].lower():
+                raise SystemExit(
+                    f"CREATE2 address derivation mismatch for {name}: proxy/salt/initcode derive "
+                    f"{derived}, record claims {creation['address']}. Aborting handoff."
+                )
+        else:
+            # Plain CREATE: the transaction must itself be a contract creation.
+            if onchain_tx.get('to') is not None:
+                raise SystemExit(
+                    f"CREATE creation for {name} has a recipient ({onchain_tx.get('to')}); "
+                    'a contract-creation transaction must not. Aborting handoff.'
+                )
         expected = expected_input.lower()
         if name == 'PoolsideFactory':
             # Constructor arguments trail the creation code; bind them exactly.
