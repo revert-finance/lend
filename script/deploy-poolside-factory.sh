@@ -8,7 +8,11 @@ case "$mode" in
   --broadcast) args=(--broadcast --slow --account deployer --gas-estimate-multiplier 200) ;;
   --resume) args=(--resume --broadcast --slow --account deployer --gas-estimate-multiplier 200) ;;
   --verify) exec python3 script/verify-poolside-factory.py ;;
-  *) echo 'Usage: bash script/deploy-poolside-factory.sh [--dry-run|--broadcast|--resume|--verify]' >&2; exit 2 ;;
+  --safe)
+    out="${2:-handoff/poolside-factory}"
+    exec python3 script/prepare-poolside-factory-safe.py broadcast/DeployPoolsideFactory.s.sol/8453/run-latest.json --out "$out"
+    ;;
+  *) echo 'Usage: bash script/deploy-poolside-factory.sh [--dry-run|--broadcast|--resume|--verify|--safe [out-dir]]' >&2; exit 2 ;;
 esac
 if [[ -z "${BASE_RPC_URL:-}" && -n "${ALCHEMY_API_KEY:-}" ]]; then
   export BASE_RPC_URL="https://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"
@@ -27,7 +31,9 @@ if [[ -n "${AERO_FORK_BLOCK:-}" ]]; then
   [[ "$mode" == --dry-run ]] || { echo 'Unset AERO_FORK_BLOCK before broadcasting.' >&2; exit 2; }
   args+=(--fork-block-number "$AERO_FORK_BLOCK")
 fi
-printf '%s\n' 'Base: deploy Simple-fee Poolside factory and authorize it in existing AutoExit.' \
+printf '%s\n' \
+  'Base: deploy PoolsideFactory bound to custody-fixed Base Aero V3Utils (0x82e55aad...) against the 2026-11-05 Aero suite.' \
+  'AutoExit is owned by Safe 0x45B22086...; after --broadcast and --verify, run --safe to generate AutoExit.setOperator(factory, true).' \
   'Keep Base bots using the deployer account paused throughout broadcast/resume to avoid nonce collisions.'
 forge script script/DeployPoolsideFactory.s.sol:DeployPoolsideFactory \
   --rpc-url "$BASE_RPC_URL" --sender "$AERO_DEPLOYER" "${args[@]}" -vv
