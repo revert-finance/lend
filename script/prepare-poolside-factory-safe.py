@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 import urllib.request
 
@@ -44,22 +45,38 @@ def strip_metadata(code_hex):
 def verify_code_identity(repo_root, rpc, creations, block):
     """Prove deployed factory and linked library are the reviewed build, not just well-formed records.
 
-    Rebuilds both artifacts from the clean pinned tree and binds runtime code and
-    creation input to chain data. Fail-closed: any mismatch aborts the handoff.
+    The reference build runs in an isolated worktree at the pinned commit with every
+    recursive submodule checked out at its recorded revision, so all compiler inputs
+    (src/, remappings, lib/ dependencies) are pinned by the commit itself. Any
+    deploy-time deviation from the pinned inputs fails the comparison. Fail-closed.
     """
     if 'PoolsidePositionDeployer' not in creations:
         raise SystemExit('Broadcast does not contain the linked PoolsidePositionDeployer creation; it is required.')
 
-    dirty = subprocess.check_output(
-        ['git', 'status', '--porcelain', '--', 'src/', 'foundry.toml'], cwd=repo_root, text=True
-    ).strip()
-    if dirty:
-        raise SystemExit(f'Working tree has uncommitted src/ or foundry.toml changes; cannot pin the build:\n{dirty}')
     commit = git_commit(repo_root)
-
-    subprocess.run(['forge', 'build', '--quiet'], cwd=repo_root, check=True)
-    factory_art = json.loads((repo_root / 'out/PoolsideFactory.sol/PoolsideFactory.json').read_text())
-    library_art = json.loads((repo_root / 'out/PoolsidePositionDeployer.sol/PoolsidePositionDeployer.json').read_text())
+    with tempfile.TemporaryDirectory() as build_dir:
+        subprocess.run(
+            ['git', 'worktree', 'add', '--detach', build_dir, commit],
+            cwd=repo_root, check=True, capture_output=True, text=True,
+        )
+        try:
+            subprocess.run(
+                ['git', 'submodule', 'update', '--init', '--recursive'],
+                cwd=build_dir, check=True, capture_output=True, text=True,
+            )
+            submodule_revisions = subprocess.check_output(
+                ['git', 'submodule', 'status', '--recursive'], cwd=build_dir, text=True
+            ).strip().splitlines()
+            subprocess.run(['forge', 'build', '--quiet'], cwd=build_dir, check=True)
+            build_root = Path(build_dir)
+            factory_art = json.loads((build_root / 'out/PoolsideFactory.sol/PoolsideFactory.json').read_text())
+            library_art = json.loads(
+                (build_root / 'out/PoolsidePositionDeployer.sol/PoolsidePositionDeployer.json').read_text()
+            )
+        finally:
+            subprocess.run(
+                ['git', 'worktree', 'remove', '--force', build_dir], cwd=repo_root, capture_output=True
+            )
 
     factory_addr = creations['PoolsideFactory']['address']
     library_addr = creations['PoolsidePositionDeployer']['address']
@@ -149,7 +166,7 @@ def verify_code_identity(repo_root, rpc, creations, block):
     identity['PoolsideFactory']['constructorArgsMatchCleanBuild'] = True
     identity['PoolsideFactory']['linkedLibrary'] = library_addr
     identity['PoolsidePositionDeployer']['linkedBy'] = factory_addr
-    return commit, identity
+    return commit, submodule_revisions, identity
 
 
 def main():
@@ -269,7 +286,7 @@ def main():
     # Bind factory AND linked-library code identity to the clean pinned build before
     # producing any authorization; a mismatch aborts the handoff.
     repo_root = Path(__file__).resolve().parents[1]
-    identity_commit, code_identity = verify_code_identity(repo_root, rpc, creations, block)
+    identity_commit, submodule_revisions, code_identity = verify_code_identity(repo_root, rpc, creations, block)
 
     safe_tx = {
         'to': AUTO_EXIT,
@@ -311,7 +328,11 @@ def main():
         'protocolSourceCommit': identity_commit,
         'codeIdentity': {
             'pinnedCommit': identity_commit,
-            'cleanTreePaths': ['src/', 'foundry.toml'],
+            'referenceBuild': (
+                'isolated git worktree at pinnedCommit with all recursive submodules at their '
+                'recorded revisions, so every compiler input (src/, remappings, lib/) is pinned'
+            ),
+            'submoduleRevisions': submodule_revisions,
             'signerInstruction': (
                 'Before signing, confirm each extcodehash equals the contract code hash shown by the '
                 'explorer or `cast keccak $(cast code <address>)`, and that runtimeCodeMatchesCleanBuild '
