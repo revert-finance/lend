@@ -1,0 +1,84 @@
+name: Formal Verification (Lean 4 + Foundry)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "verification/**"
+      - ".github/workflows/verification.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "verification/**"
+      - ".github/workflows/verification.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: verification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Lean 4 Proofs & Foundry Differential / Invariant Suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Notice if src/ changed without verification/ updates
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          SRC_DIFF=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- src/)
+          VER_DIFF=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- verification/)
+          if [ -n "$SRC_DIFF" ] && [ -z "$VER_DIFF" ]; then
+            echo "::notice::src/ files changed without verification/ updates. Confirm whether Lean 4 models or proofs need syncing."
+          fi
+
+      - name: Cache elan and Lean build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            verification/.lake
+          key: lean-${{ runner.os }}-${{ hashFiles('verification/lean-toolchain', 'verification/lakefile.toml', 'verification/lake-manifest.json') }}
+          restore-keys: |
+            lean-${{ runner.os }}-
+
+      - name: Install elan and Lean toolchain
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat verification/lean-toolchain)"
+
+      - name: Build Lean 4 proofs & differential CLI (verify 0 sorrys)
+        working-directory: verification
+        run: |
+          lake build
+          if grep -rn --include="*.lean" -E '\bsorry\b|\badmit\b' V3Vault/ V3Vault.lean Main.lean; then
+            echo "ERROR: found sorry/admit in Lean proofs"
+            exit 1
+          fi
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Run Foundry differential & stateful invariant suites
+        working-directory: verification/foundry
+        run: forge test --offline --fuzz-runs 256 -vv
+
+      - name: Verify parent repo and lib/ remain clean after forge test
+        run: |
+          STATUS=$(git status --porcelain)
+          if [ -n "$STATUS" ]; then
+            echo "ERROR: working tree mutated during verification:"
+            echo "$STATUS"
+            exit 1
+          fi

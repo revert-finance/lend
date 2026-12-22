@@ -231,6 +231,22 @@ contract V3VaultHandler is Test {
     uint256 public callsLeverageDown;
     uint256 public callsAdminMutate;
     uint256 public callsBankRun;
+    uint256 public unexpectedReverts;
+    bytes4 public lastUnexpectedSelector;
+
+    function _selector(bytes memory err) internal pure returns (bytes4 sel) {
+        if (err.length < 4) return bytes4(0);
+        assembly {
+            sel := mload(add(err, 32))
+        }
+    }
+
+    function _recordIfUnexpected(bytes memory err, bool expected) internal {
+        if (!expected) {
+            unexpectedReverts++;
+            lastUnexpectedSelector = _selector(err);
+        }
+    }
 
     constructor(
         V3Vault _vault,
@@ -280,10 +296,18 @@ contract V3VaultHandler is Test {
         asset.mint(actor, amt);
         vm.startPrank(actor);
         asset.approve(address(vault), amt);
-        // Tolerate daily-limit reverts on day rollover so the stateful campaign explores all paths cleanly.
+        // Tolerate expected daily/global limit reverts on day rollover; flag any unexpected revert/panic.
         try vault.deposit(amt, actor) {
             callsDeposit++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.GlobalLendLimit.selector
+                    || s == Constants.DailyLendIncreaseLimit.selector
+                    || s == Constants.AmountError.selector
+            );
+        }
         vm.stopPrank();
     }
 
@@ -300,7 +324,15 @@ contract V3VaultHandler is Test {
         asset.approve(address(vault), needed);
         try vault.mint(sh, actor) {
             callsMint++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.GlobalLendLimit.selector
+                    || s == Constants.DailyLendIncreaseLimit.selector
+                    || s == Constants.AmountError.selector
+            );
+        }
         vm.stopPrank();
     }
 
@@ -313,7 +345,13 @@ contract V3VaultHandler is Test {
         vm.prank(actor);
         try vault.withdraw(amt, actor, actor) {
             callsWithdraw++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.InsufficientLiquidity.selector || s == Constants.AmountError.selector
+            );
+        }
     }
 
     function handler_redeem(uint8 actorSeed, uint64 shRaw) external {
@@ -325,7 +363,13 @@ contract V3VaultHandler is Test {
         vm.prank(actor);
         try vault.redeem(sh, actor, actor) {
             callsRedeem++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.InsufficientLiquidity.selector || s == Constants.AmountError.selector
+            );
+        }
     }
 
     function handler_create(uint8 actorSeed, uint8 pairSeed, uint32 valRaw) external {
@@ -369,7 +413,19 @@ contract V3VaultHandler is Test {
         vm.prank(owner);
         try vault.borrow(tid, amt) {
             callsBorrow++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.CollateralFail.selector
+                    || s == Constants.CollateralValueLimit.selector
+                    || s == Constants.GlobalDebtLimit.selector
+                    || s == Constants.DailyDebtIncreaseLimit.selector
+                    || s == Constants.InsufficientLiquidity.selector
+                    || s == Constants.MinLoanSize.selector
+                    || s == Constants.AmountError.selector
+            );
+        }
     }
 
     function handler_repay(uint8 loanSeed, uint32 amtRaw, bool isShare) external {
@@ -391,7 +447,15 @@ contract V3VaultHandler is Test {
         asset.approve(address(vault), curDebt + 100);
         try vault.repay(tid, amt, isShare) {
             callsRepay++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.NoSharesRepayed.selector
+                    || s == Constants.MinLoanSize.selector
+                    || s == Constants.AmountError.selector
+            );
+        }
         vm.stopPrank();
     }
 
@@ -465,7 +529,15 @@ contract V3VaultHandler is Test {
         try vault.liquidate(IVault.LiquidateParams(tid, 0, 0, liquidator, "", block.timestamp + 100)) {
             callsLiquidate++;
             if (liqCost < debt) callsBadDebtLiquidate++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.NotLiquidatable.selector
+                    || s == Constants.InsufficientLiquidity.selector
+                    || s == Constants.CollateralFail.selector
+            );
+        }
     }
 
     function handler_decreaseLiquidityAndCollect(uint8 loanSeed, uint16 liqRaw) external {
@@ -490,7 +562,16 @@ contract V3VaultHandler is Test {
             })
         ) {
             callsDecreaseLiq++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.CollateralFail.selector
+                    || s == Constants.CollateralValueLimit.selector
+                    || s == Constants.NoLiquidity.selector
+                    || s == Constants.NeedsRepay.selector
+            );
+        }
     }
 
     function handler_transformReplace(uint8 loanSeed, uint8 pairSeed) external {
@@ -513,7 +594,15 @@ contract V3VaultHandler is Test {
         ) {
             allTokenIds.push(newTid);
             callsTransformReplace++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.CollateralFail.selector
+                    || s == Constants.CollateralValueLimit.selector
+                    || s == Constants.TransformFailed.selector
+            );
+        }
     }
 
     function handler_withdrawReserves(uint32 amtRaw) external {
@@ -528,7 +617,10 @@ contract V3VaultHandler is Test {
 
         try vault.withdrawReserves(amt, address(this)) {
             callsWithdrawReserves++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(err, s == Constants.InsufficientLiquidity.selector);
+        }
     }
 
     /// @notice Stateful action: real `LeverageTransformer.leverageUp()` inside `V3Vault.transform()`.
@@ -568,7 +660,20 @@ contract V3VaultHandler is Test {
         vm.prank(owner);
         try vault.transform(tid, address(levTransformer), abi.encodeCall(LeverageTransformer.leverageUp, (params))) {
             callsLeverageUp++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.CollateralFail.selector
+                    || s == Constants.CollateralValueLimit.selector
+                    || s == Constants.GlobalDebtLimit.selector
+                    || s == Constants.DailyDebtIncreaseLimit.selector
+                    || s == Constants.InsufficientLiquidity.selector
+                    || s == Constants.MinLoanSize.selector
+                    || s == Constants.TransformFailed.selector
+                    || s == Constants.AmountError.selector
+            );
+        }
     }
 
     /// @notice Adversarial action: real `LeverageTransformer.leverageDown()` inside `V3Vault.transform()`
@@ -601,7 +706,20 @@ contract V3VaultHandler is Test {
         vm.prank(owner);
         try vault.transform(tid, address(levTransformer), abi.encodeCall(LeverageTransformer.leverageDown, (params))) {
             callsLeverageDown++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.CollateralFail.selector
+                    || s == Constants.CollateralValueLimit.selector
+                    || s == Constants.TransformFailed.selector
+                    || s == Constants.NoLiquidity.selector
+                    || s == Constants.NeedsRepay.selector
+                    || s == Constants.NoSharesRepayed.selector
+                    || s == Constants.MinLoanSize.selector
+                    || s == Constants.AmountError.selector
+            );
+        }
     }
 
     /// @notice Adversarial action: mid-flight admin mutations of collateral factors, collateral value caps,
@@ -631,7 +749,13 @@ contract V3VaultHandler is Test {
                 vm.prank(actor);
                 try vault.withdraw(maxW, actor, actor) {
                     anyWithdrew = true;
-                } catch {}
+                } catch (bytes memory err) {
+                    bytes4 s = _selector(err);
+                    _recordIfUnexpected(
+                        err,
+                        s == Constants.InsufficientLiquidity.selector || s == Constants.AmountError.selector
+                    );
+                }
             }
         }
         if (anyWithdrew) callsBankRun++;
@@ -867,6 +991,15 @@ contract V3VaultInvariantTest is Test {
         assertEq(asset.balanceOf(address(levTransformer)), 0, "LeverageTransformer stranded asset!");
         assertEq(tB.balanceOf(address(levTransformer)), 0, "LeverageTransformer stranded tB!");
         assertEq(tC.balanceOf(address(levTransformer)), 0, "LeverageTransformer stranded tC!");
+    }
+
+    /// @notice INVARIANT 9: No handler ever hit an unexpected revert or Solidity panic.
+    function invariant_noUnexpectedReverts() public {
+        assertEq(
+            handler.unexpectedReverts(),
+            0,
+            "unexpected revert in handler (inspect lastUnexpectedSelector)"
+        );
     }
 
     /// @notice Logs executed mutation counts at the end of a sequence (visible with `-vv`).

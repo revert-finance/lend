@@ -7,13 +7,16 @@ allow_paths = ["../.."]
 optimizer = true
 optimizer_runs = 200
 solc = "0.8.24"
+offline = true
+auto_detect_remappings = false
 ffi = true
-fuzz = { runs = 64 }
+fuzz = { runs = 256 }
 invariant = { runs = 256, depth = 100, fail_on_revert = false }
 
 remappings = [
   "lend/=../../src/",
   "forge-std/=../../lib/forge-std/src/",
+  "ds-test/=../../lib/forge-std/lib/ds-test/src/",
   "@openzeppelin/=../../lib/openzeppelin-contracts/",
   "@uniswap/v3-core/=../../lib/v3-core/",
   "@uniswap/v3-periphery/=../../lib/v3-periphery/",

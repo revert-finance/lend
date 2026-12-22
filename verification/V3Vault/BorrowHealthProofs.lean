@@ -75,7 +75,7 @@ theorem buffered_healthy_headroom
   exact (Nat.le_div_iff_mul_le Q32_pos).mp hbuf
 
 /-- Conversely, for any debt `> 0` that passes the 95% buffer, `collateralValue` is STRICTLY
-    greater than `debt` whenever `collateralValue ≥ 20` (so 1 wei of interest cannot liquidate it!). -/
+    greater than `debt` whenever `debt ≥ 20` (so 1 wei of interest cannot liquidate it!). -/
 theorem buffered_healthy_strict_margin
     (debt fullValue cfX32 : Nat)
     (hdebt_pos : 0 < debt)
