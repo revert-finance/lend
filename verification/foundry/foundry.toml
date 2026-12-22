@@ -7,7 +7,6 @@ allow_paths = ["../.."]
 optimizer = true
 optimizer_runs = 200
 solc = "0.8.24"
-offline = true
 auto_detect_remappings = false
 ffi = true
 fuzz = { runs = 256 }

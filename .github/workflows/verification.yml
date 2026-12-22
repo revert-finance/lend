@@ -73,7 +73,7 @@ jobs:
 
       - name: Run Foundry differential & stateful invariant suites
         working-directory: verification/foundry
-        run: forge test --offline --fuzz-runs 256 -vv
+        run: forge test --fuzz-runs 256 -vv
 
       - name: Verify parent repo and lib/ remain clean after forge test
         run: |
