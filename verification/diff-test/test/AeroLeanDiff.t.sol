@@ -378,9 +378,12 @@ contract AeroLeanDiffTest is Test {
         cmd[6] = vm.toString(denom);
         (uint256 leanOk, uint256 leanOut) = abi.decode(vm.ffi(cmd), (uint256, uint256));
 
-        uint256 solOut = oracle.exposed_sumMulDiv(a, b, c, d, denom);
-        assertEq(leanOk, 1);
-        assertEq(solOut, leanOut, "V3Oracle._sumMulDiv mismatch vs Lean");
+        try oracle.exposed_sumMulDiv(a, b, c, d, denom) returns (uint256 solOut) {
+            assertEq(leanOk, 1, "Solidity succeeded where Lean errored");
+            assertEq(solOut, leanOut, "V3Oracle._sumMulDiv mismatch vs Lean");
+        } catch {
+            assertEq(leanOk, 0, "Solidity reverted where Lean succeeded");
+        }
     }
 
     /// @notice Differential fuzz: REAL Aero `CompoundOutcome.check` vs Lean `compoundOutcomeCheck`.
@@ -456,7 +459,12 @@ contract AeroLeanDiffTest is Test {
         assertLe(sLeft, dleft, "daily debt headroom must never increase on bad debt");
     }
 
-    /// @notice Differential fuzz + freshness test on REAL Aero `StockTwapFeed.sol` vs Lean `stockTwapMeanTick`.
+    /// @notice Differential fuzz + exact-tick pinning on REAL unmodified Aero `StockTwapFeed.sol` vs Lean `stockTwapMeanTick`.
+    ///         Uses `maxDifferenceBps = 1` and probes the exact 1-wei acceptance boundary `e_hi = q + q / 9999`:
+    ///           - `latestRoundData()` with `expected = e_hi` PASSES iff `observed >= q`
+    ///           - `latestRoundData()` with `expected = e_hi + 1` REVERTS `PriceDifferenceExceeded` iff `observed <= q`
+    ///         Together these pin down `observed == q` to the exact wei, establishing `_meanTick() == int24(leanTick)`
+    ///         (including negative fractional deltas where floor division differs from truncation toward zero by 1 tick).
     function testFuzz_aero_diff_stockTwapFeedMeanTickAndGuards(
         int32 tickRaw,
         uint16 periodRaw,
@@ -477,32 +485,91 @@ contract AeroLeanDiffTest is Test {
         AeroMockStockPool stockPool = new AeroMockStockPool(address(stock), address(usdc));
         stockPool.setCumulatives(0, delta);
 
-        // Compute exact expected stock USD price matching `leanTick` so `PriceDifferenceExceeded` doesn't trip
         if (leanOk == 1) {
-            uint256 observed = OracleLibrary.getQuoteAtTick(int24(leanTick), 1e8, address(stock), address(usdc));
-            if (observed == 0) return;
-            // With usdcAnswer = 1e8 ($1), expected = stockAnswer * 1e6 / 1e8 = stockAnswer / 100
-            int256 stockAnswer = int256(observed * 100);
-            if (stockAnswer <= 0) return;
-            AeroMockFeed sFeed = new AeroMockFeed(8, stockAnswer);
+            uint256 q = OracleLibrary.getQuoteAtTick(int24(leanTick), 1e8, address(stock), address(usdc));
+            if (q == 0 || q > type(uint128).max) return;
+            uint256 eHi = q + q / 9_999;
+            int256 ansPass = int256(eHi * 100);
+            int256 ansFail = int256((eHi + 1) * 100);
+
+            AeroMockFeed sFeed = new AeroMockFeed(8, ansPass);
             AeroMockFeed uFeed = new AeroMockFeed(8, 1e8);
             uint256 sTime = block.timestamp - 50;
             uint256 uTime = block.timestamp - 10; // fresher USDC must NOT overwrite sTime!
-            sFeed.setData(7, stockAnswer, sTime, sTime, 7);
+            sFeed.setData(7, ansPass, sTime, sTime, 7);
             uFeed.setData(9, 1e8, uTime, uTime, 9);
 
             StockTwapFeed stf = new StockTwapFeed(
                 sFeed, uFeed, IUniswapV3Pool(address(stockPool)), address(stock), address(usdc),
-                600, 600, period, 100
+                600, 600, period, 1
             );
             (uint80 rId, int256 ans,, uint256 uAt,) = stf.latestRoundData();
             assertEq(rId, 7);
-            assertEq(ans, stockAnswer);
+            assertEq(ans, ansPass);
             assertEq(uAt, sTime, "StockTwapFeed must preserve original stockFeed updatedAt");
 
+            // One wei above eHi MUST revert with PriceDifferenceExceeded (pins observed == q to the single wei!)
+            sFeed.setData(7, ansFail, sTime, sTime, 7);
+            vm.expectRevert(StockTwapFeed.PriceDifferenceExceeded.selector);
+            stf.latestRoundData();
+
             // Stale stockFeed reverts even with fresh usdcFeed
-            sFeed.setData(7, stockAnswer, block.timestamp - 601, block.timestamp - 601, 7);
+            sFeed.setData(7, ansPass, block.timestamp - 601, block.timestamp - 601, 7);
             vm.expectRevert(StockTwapFeed.InvalidRound.selector);
+            stf.latestRoundData();
+        } else {
+            AeroMockFeed sFeed = new AeroMockFeed(8, 1e8);
+            AeroMockFeed uFeed = new AeroMockFeed(8, 1e8);
+            sFeed.setData(1, 1e8, block.timestamp - 10, block.timestamp - 10, 1);
+            uFeed.setData(1, 1e8, block.timestamp - 10, block.timestamp - 10, 1);
+            StockTwapFeed stf = new StockTwapFeed(
+                sFeed, uFeed, IUniswapV3Pool(address(stockPool)), address(stock), address(usdc),
+                600, 600, period, 1
+            );
+            vm.expectRevert(StockTwapFeed.InvalidRound.selector);
+            stf.latestRoundData();
+        }
+    }
+
+    /// @notice Deterministic check on negative fractional TWAP deltas: verifies `StockTwapFeed._meanTick()`
+    ///         uses floor division (toward -infinity) and strictly rejects the truncated-toward-zero tick.
+    function test_aero_diff_stockTwapFeed_negativeFractionalFloorVsTruncate() public {
+        int56[4] memory deltas = [int56(-1), int56(-59), int56(-61), int56(-119)];
+        int24[4] memory expectedFloorTicks = [int24(-1), int24(-1), int24(-2), int24(-2)];
+        uint32 period = 60;
+
+        AeroMockERC20 stock = new AeroMockERC20("NVDAc", "NVDAc", 8);
+        AeroMockStockPool stockPool = new AeroMockStockPool(address(stock), address(usdc));
+        AeroMockFeed sFeed = new AeroMockFeed(8, 1e8);
+        AeroMockFeed uFeed = new AeroMockFeed(8, 1e8);
+        uFeed.setData(1, 1e8, block.timestamp - 10, block.timestamp - 10, 1);
+        StockTwapFeed stf = new StockTwapFeed(
+            sFeed, uFeed, IUniswapV3Pool(address(stockPool)), address(stock), address(usdc),
+            600, 600, period, 1
+        );
+
+        for (uint256 i; i < deltas.length; ++i) {
+            stockPool.setCumulatives(0, deltas[i]);
+
+            string[] memory cmd = new string[](4);
+            cmd[0] = LEAN_CLI;
+            cmd[1] = "abi-stock-twap-tick";
+            cmd[2] = vm.toString(int256(deltas[i]));
+            cmd[3] = vm.toString(uint256(period));
+            (uint256 leanOk, int256 leanTick) = abi.decode(vm.ffi(cmd), (uint256, int256));
+            assertEq(leanOk, 1);
+            assertEq(leanTick, int256(expectedFloorTicks[i]), "Lean floor tick mismatch");
+
+            uint256 qFloor = OracleLibrary.getQuoteAtTick(expectedFloorTicks[i], 1e8, address(stock), address(usdc));
+            uint256 qTrunc = OracleLibrary.getQuoteAtTick(expectedFloorTicks[i] + 1, 1e8, address(stock), address(usdc));
+            assertTrue(qFloor != qTrunc, "floor and truncated tick quotes must differ");
+
+            uint256 eHi = qFloor + qFloor / 9_999;
+            sFeed.setData(1, int256(eHi * 100), block.timestamp - 10, block.timestamp - 10, 1);
+            stf.latestRoundData();
+
+            sFeed.setData(1, int256((eHi + 1) * 100), block.timestamp - 10, block.timestamp - 10, 1);
+            vm.expectRevert(StockTwapFeed.PriceDifferenceExceeded.selector);
             stf.latestRoundData();
         }
     }

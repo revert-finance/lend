@@ -43,6 +43,22 @@ contract PoolsideHandler is Test {
     mapping(uint256 => address) public expectedNftRecipient;
     mapping(uint256 => bool) public everClosed;
     uint256 public attackerSuccesses;
+    uint256 public unexpectedReverts;
+    bytes4 public lastUnexpectedSelector;
+
+    function _selector(bytes memory err) internal pure returns (bytes4 sel) {
+        if (err.length < 4) return bytes4(0);
+        assembly ("memory-safe") {
+            sel := mload(add(err, 32))
+        }
+    }
+
+    function _recordIfUnexpected(bytes memory err, bool expected) internal {
+        if (!expected) {
+            unexpectedReverts++;
+            lastUnexpectedSelector = _selector(err);
+        }
+    }
 
     uint256 public createdCount;
     uint256 public manualWithdrawCount;
@@ -236,11 +252,34 @@ contract PoolsideHandler is Test {
             try automation.autoCompoundWithVaultAndRewardCompound(acp, address(vault), rp) {
                 autoCompoundCount++;
                 stakeFlipCount++;
-            } catch {}
+            } catch (bytes memory err) {
+                bytes4 s = _selector(err);
+                _recordIfUnexpected(
+                    err,
+                    s == Constants.Unauthorized.selector
+                        || s == Constants.NotReady.selector
+                        || s == Constants.NotConfigured.selector
+                        || s == Constants.NotEnoughReward.selector
+                        || s == Constants.TransformFailed.selector
+                        || s == Constants.CollateralFail.selector
+                        || s == GaugeManager.InsidePenaltyWindow.selector
+                        || s == CompoundOutcome.ExcessiveCompoundLeftover.selector
+                );
+            }
         } else {
             try automation.autoCompoundWithVault(acp, address(vault), force) {
                 autoCompoundCount++;
-            } catch {}
+            } catch (bytes memory err) {
+                bytes4 s = _selector(err);
+                _recordIfUnexpected(
+                    err,
+                    s == Constants.NotReady.selector
+                        || s == Constants.NotConfigured.selector
+                        || s == Constants.NotEnoughReward.selector
+                        || s == Constants.TransformFailed.selector
+                        || s == CompoundOutcome.ExcessiveCompoundLeftover.selector
+                );
+            }
         }
         vm.stopPrank();
     }
@@ -371,7 +410,17 @@ contract PoolsideHandler is Test {
             expectedNftRecipient[tid] = address(holder);
             everClosed[tid] = true;
             autoExitCount++;
-        } catch {}
+        } catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == PoolsidePosition.InvalidState.selector
+                    || s == PoolsidePosition.InsidePenaltyWindow.selector
+                    || s == Constants.NotReady.selector
+                    || s == Constants.NotConfigured.selector
+                    || s == Constants.NoLiquidity.selector
+            );
+        }
     }
 
     /// 9. Beneficiary claims NFT (if closed & still on holder), accidental tokens/ETH, and rewards.
@@ -394,9 +443,23 @@ contract PoolsideHandler is Test {
         holder.claimTokens(toks);
         holder.claimNative();
         if (holder.state() == PoolsidePosition.State.Active) {
-            try holder.claimRewards() {} catch {}
+            try holder.claimRewards() {} catch (bytes memory err) {
+                bytes4 s = _selector(err);
+                _recordIfUnexpected(
+                    err,
+                    s == Constants.NotStaked.selector || s == GaugeManager.InsidePenaltyWindow.selector
+                );
+            }
         }
-        try holder.claimRootDeferredRewards() {} catch {}
+        try holder.claimRootDeferredRewards() {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == GaugeManager.NoDeferredClaim.selector
+                    || s == GaugeManager.DeferredAccountingMismatch.selector
+                    || s == Constants.InsufficientLiquidity.selector
+            );
+        }
         if (claimNftFlag && holder.state() == PoolsidePosition.State.Closed && npm.ownerOf(tid) == address(holder)) {
             holder.claimNFT(user);
             expectedNftRecipient[tid] = user;
@@ -669,5 +732,10 @@ contract PoolsideInvariantTest is Test {
     function invariant_poolsideGaugeRewardsBacked() public {
         uint256 backing = aero.balanceOf(address(gm)) + rootSys.pendingRedeems(address(gm));
         assertGe(backing, gm.reservedRewards(), "gaugeManager rewards under-backed");
+    }
+
+    /// 7. No legitimate Poolside handler ever hit an unexpected revert or Solidity panic.
+    function invariant_poolsideNoUnexpectedReverts() public {
+        assertEq(handler.unexpectedReverts(), 0, "unexpected revert in PoolsideHandler!");
     }
 }

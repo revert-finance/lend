@@ -313,13 +313,38 @@ contract AeroGaugeHandler is Test {
     function getTokenIdCount() external view returns (uint256) { return allTokenIds.length; }
     function getActor(uint256 i) external view returns (address) { return actors[i]; }
 
+    uint256 public unexpectedReverts;
+    bytes4 public lastUnexpectedSelector;
+
+    function _selector(bytes memory err) internal pure returns (bytes4 sel) {
+        if (err.length < 4) return bytes4(0);
+        assembly ("memory-safe") {
+            sel := mload(add(err, 32))
+        }
+    }
+
+    function _recordIfUnexpected(bytes memory err, bool expected) internal {
+        if (!expected) {
+            unexpectedReverts++;
+            lastUnexpectedSelector = _selector(err);
+        }
+    }
+
     function handler_deposit(uint8 aSeed, uint32 amtRaw) external {
         address actor = actors[aSeed % 4];
         uint256 amt = bound(uint256(amtRaw), 100, 100_000);
         usdc.mint(actor, amt);
         vm.startPrank(actor);
         usdc.approve(address(vault), amt);
-        try vault.deposit(amt, actor) {} catch {}
+        try vault.deposit(amt, actor) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.GlobalLendLimit.selector
+                    || s == Constants.DailyLendIncreaseLimit.selector
+                    || s == Constants.AmountError.selector
+            );
+        }
         vm.stopPrank();
     }
 
@@ -329,7 +354,13 @@ contract AeroGaugeHandler is Test {
         if (maxW == 0) return;
         uint256 amt = bound(uint256(amtRaw), 1, maxW);
         vm.prank(actor);
-        try vault.withdraw(amt, actor, actor) {} catch {}
+        try vault.withdraw(amt, actor, actor) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.InsufficientLiquidity.selector || s == Constants.AmountError.selector
+            );
+        }
     }
 
     function handler_create(uint8 aSeed, bool useAeroPool, uint16 liqRaw) external {
@@ -353,7 +384,16 @@ contract AeroGaugeHandler is Test {
         if (owner == address(0)) return;
         if (feeRaw % 3 == 0) npm.addOwedFees(tid, uint128(feeRaw % 50), uint128(feeRaw % 50));
         vm.prank(owner);
-        try vault.stakePosition(tid) {} catch {}
+        try vault.stakePosition(tid) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.InvalidConfig.selector
+                    || s == Constants.CollateralFail.selector
+                    || s == Constants.NotReady.selector
+                    || s == GaugeManager.UnknownGauge.selector
+            );
+        }
     }
 
     function handler_unstake(uint8 tidSeed, bool deferMode) external {
@@ -364,7 +404,10 @@ contract AeroGaugeHandler is Test {
         gaugeNonAero.setDeferOnWithdraw(deferMode);
         gaugeWithAero.setDeferOnWithdraw(deferMode);
         vm.prank(owner);
-        try vault.unstakePosition(tid) {} catch {}
+        try vault.unstakePosition(tid) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(err, s == Constants.NotStaked.selector || s == Constants.InvalidConfig.selector);
+        }
     }
 
     function handler_accrueGaugeReward(uint8 tidSeed, uint16 rewRaw) external {
@@ -378,7 +421,15 @@ contract AeroGaugeHandler is Test {
 
     function handler_recoverDeferred(bool useAeroGauge) external {
         address g = useAeroGauge ? address(gaugeWithAero) : address(gaugeNonAero);
-        try gm.recoverDeferredRewards(g) {} catch {}
+        try gm.recoverDeferredRewards(g) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == GaugeManager.UnknownGauge.selector
+                    || s == GaugeManager.NoDeferredClaim.selector
+                    || s == Constants.NotReady.selector
+            );
+        }
     }
 
     function handler_claimRewards(uint8 tidSeed) external {
@@ -387,7 +438,15 @@ contract AeroGaugeHandler is Test {
         address owner = vault.ownerOf(tid);
         if (owner == address(0)) return;
         vm.prank(owner);
-        try gm.claimRewards(tid, owner) {} catch {}
+        try gm.claimRewards(tid, owner) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.NotStaked.selector
+                    || s == Constants.NotDepositor.selector
+                    || s == Constants.Unauthorized.selector
+            );
+        }
     }
 
     function handler_claimDeferred(uint8 aSeed, bool useAeroGauge, uint8 batchSeed) external {
@@ -396,13 +455,30 @@ contract AeroGaugeHandler is Test {
         uint256 curB = gm.currentDeferredBatch(g);
         uint256 b = curB == 0 ? 0 : batchSeed % (curB + 1);
         vm.prank(actor);
-        try gm.claimDeferredRewards(g, b, actor) {} catch {}
+        try gm.claimDeferredRewards(g, b, actor) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == GaugeManager.NoDeferredClaim.selector
+                    || s == GaugeManager.DeferredAccountingMismatch.selector
+                    || s == Constants.NotReady.selector
+                    || s == GaugeManager.UnknownGauge.selector
+            );
+        }
     }
 
     function handler_claimRootDeferred(uint8 aSeed) external {
         address actor = actors[aSeed % 4];
         vm.prank(actor);
-        try gm.claimRootDeferredRewards(actor) {} catch {}
+        try gm.claimRootDeferredRewards(actor) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == GaugeManager.NoDeferredClaim.selector
+                    || s == GaugeManager.DeferredAccountingMismatch.selector
+                    || s == Constants.InsufficientLiquidity.selector
+            );
+        }
     }
 
     /// @notice Adversarial withdrawer constantly sweeping AERO surplus from GaugeManager!
@@ -413,7 +489,10 @@ contract AeroGaugeHandler is Test {
         }
         address[] memory toks = new address[](1);
         toks[0] = address(aero);
-        try gm.withdrawBalances(toks, address(this)) {} catch {}
+        try gm.withdrawBalances(toks, address(this)) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(err, s == Constants.Unauthorized.selector);
+        }
     }
 
     function handler_borrow(uint8 tidSeed, uint32 amtRaw) external {
@@ -421,9 +500,25 @@ contract AeroGaugeHandler is Test {
         uint256 tid = allTokenIds[tidSeed % allTokenIds.length];
         address owner = vault.ownerOf(tid);
         if (owner == address(0)) return;
-        uint256 amt = bound(uint256(amtRaw), 100, 10_000);
+        uint256 cash = usdc.balanceOf(address(vault));
+        if (cash < 100) return;
+        uint256 cap = cash < 10_000 ? cash : 10_000;
+        uint256 amt = bound(uint256(amtRaw), 100, cap);
         vm.prank(owner);
-        try vault.borrow(tid, amt) {} catch {}
+        try vault.borrow(tid, amt) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.CollateralFail.selector
+                    || s == Constants.CollateralValueLimit.selector
+                    || s == VaultLib.CollateralValueLimit.selector
+                    || s == Constants.GlobalDebtLimit.selector
+                    || s == Constants.DailyDebtIncreaseLimit.selector
+                    || s == Constants.InsufficientLiquidity.selector
+                    || s == Constants.MinLoanSize.selector
+                    || s == Constants.AmountError.selector
+            );
+        }
     }
 
     function handler_repay(uint8 tidSeed, uint32 amtRaw) external {
@@ -434,7 +529,15 @@ contract AeroGaugeHandler is Test {
         uint256 amt = bound(uint256(amtRaw), 1, debt);
         usdc.mint(address(this), amt);
         usdc.approve(address(vault), amt);
-        try vault.repay(tid, amt, false) {} catch {}
+        try vault.repay(tid, amt, false) {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.NoSharesRepayed.selector
+                    || s == Constants.MinLoanSize.selector
+                    || s == Constants.AmountError.selector
+            );
+        }
     }
 
     function handler_liquidate(uint8 tidSeed, uint16 pfRaw, bool deferMode) external {
@@ -450,7 +553,16 @@ contract AeroGaugeHandler is Test {
             usdc.mint(address(this), liqCost);
             usdc.approve(address(vault), liqCost);
         }
-        try vault.liquidate(IVault.LiquidateParams(tid, 0, 0, address(this), block.timestamp + 100)) {} catch {}
+        try vault.liquidate(IVault.LiquidateParams(tid, 0, 0, address(this), block.timestamp + 100)) {}
+        catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(
+                err,
+                s == Constants.NotLiquidatable.selector
+                    || s == Constants.InsufficientLiquidity.selector
+                    || s == Constants.CollateralFail.selector
+            );
+        }
     }
 
     function handler_remove(uint8 tidSeed) external {
@@ -459,7 +571,10 @@ contract AeroGaugeHandler is Test {
         address owner = vault.ownerOf(tid);
         if (owner == address(0)) return;
         vm.prank(owner);
-        try vault.remove(tid, owner, "") {} catch {}
+        try vault.remove(tid, owner, "") {} catch (bytes memory err) {
+            bytes4 s = _selector(err);
+            _recordIfUnexpected(err, s == Constants.NeedsRepay.selector || s == Constants.Unauthorized.selector);
+        }
     }
 
     function handler_warpAndRoll(uint16 dtRaw, uint8 blkRaw) external {
@@ -641,5 +756,10 @@ contract AeroGaugeInvariantTest is Test {
             if (vault.ownerOf(handler.allTokenIds(i)) != address(0)) activeOwners++;
         }
         assertEq(totalEnumerated, activeOwners, "ownedTokens count != active vault positions");
+    }
+
+    /// @notice INVARIANT 7: No handler ever hit an unexpected revert or Solidity panic.
+    function invariant_noUnexpectedReverts() public {
+        assertEq(handler.unexpectedReverts(), 0, "unexpected revert in AeroGaugeHandler!");
     }
 }

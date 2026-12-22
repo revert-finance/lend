@@ -9,6 +9,7 @@ optimizer_runs = 25
 via_ir = true
 evm_version = "cancun"
 solc = "0.8.24"
+auto_detect_remappings = false
 ffi = true
 fuzz = { runs = 256 }
 invariant = { runs = 256, depth = 100, fail_on_revert = false }

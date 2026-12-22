@@ -206,6 +206,23 @@ contract PeriphNPM {
     mapping(address => mapping(address => bool)) public isApprovedForAll;
     uint256 public nextId = 1;
 
+    // Per-caller accounting hooks so invariant handlers derive expected protocol fees & refunds independently
+    mapping(address => uint256) public lastMintAmount0;
+    mapping(address => uint256) public lastMintAmount1;
+    mapping(address => uint256) public lastIncreaseAmount0;
+    mapping(address => uint256) public lastIncreaseAmount1;
+    mapping(address => uint256) public lastCollectAmount0;
+    mapping(address => uint256) public lastCollectAmount1;
+
+    function clearCallerAccounting(address caller) external {
+        lastMintAmount0[caller] = 0;
+        lastMintAmount1[caller] = 0;
+        lastIncreaseAmount0[caller] = 0;
+        lastIncreaseAmount1[caller] = 0;
+        lastCollectAmount0[caller] = 0;
+        lastCollectAmount1[caller] = 0;
+    }
+
     constructor(address f, address w) {
         factory = f;
         WETH9 = w;
@@ -321,6 +338,8 @@ contract PeriphNPM {
         }
 
         tokenId = nextId++;
+        lastMintAmount0[msg.sender] = amount0;
+        lastMintAmount1[msg.sender] = amount1;
         pos[tokenId] = Pos(
             params.recipient,
             params.token0,
@@ -375,6 +394,8 @@ contract PeriphNPM {
             IPeriphERC20(p.token1).burn(address(this), amount1);
         }
         p.liquidity += liquidity;
+        lastIncreaseAmount0[msg.sender] = amount0;
+        lastIncreaseAmount1[msg.sender] = amount1;
     }
 
     function decreaseLiquidity(INonfungiblePositionManager.DecreaseLiquidityParams calldata params)
@@ -405,6 +426,8 @@ contract PeriphNPM {
         p.owed1 -= uint128(amount1);
         if (amount0 > 0) IPeriphERC20(p.token0).mint(params.recipient, amount0);
         if (amount1 > 0) IPeriphERC20(p.token1).mint(params.recipient, amount1);
+        lastCollectAmount0[msg.sender] = amount0;
+        lastCollectAmount1[msg.sender] = amount1;
     }
 
     function positions(uint256 id)
@@ -507,25 +530,33 @@ contract PeriphAeroGauge {
         }
     }
 
-    function getReward(uint256 tid) external {
-        require(staker[tid] == msg.sender, "not staker");
-        uint256 r = tokenRewards[tid];
-        tokenRewards[tid] = 0;
-        if (r > 0) rootSys.deliver(msg.sender, r);
+    function claimEmissions(address account, address recipient, uint256[] calldata ids) external {
+        require(account == msg.sender, "auth");
+        uint256 total = deferredEmissions[account];
+        deferredEmissions[account] = 0;
+        for (uint256 i; i < ids.length; ++i) {
+            uint256 tid = ids[i];
+            if (staker[tid] == account) {
+                total += tokenRewards[tid];
+                tokenRewards[tid] = 0;
+            }
+        }
+        if (total > 0) rootSys.deliver(recipient, total);
     }
 
-    function claimDeferredEmissions() external {
-        uint256 amt = deferredEmissions[msg.sender];
-        deferredEmissions[msg.sender] = 0;
-        if (amt > 0) rootSys.deliver(msg.sender, amt);
-    }
-
-    function earned(address, uint256 tid) external view returns (uint256) {
-        return tokenRewards[tid];
+    function earned(address account, uint256[] calldata ids) external view returns (uint256 total) {
+        total = deferredEmissions[account];
+        for (uint256 i; i < ids.length; ++i) {
+            if (staker[ids[i]] == account) total += tokenRewards[ids[i]];
+        }
     }
 
     function rewardToken() external view returns (address) {
         return address(rootSys.aero());
+    }
+
+    function onERC721Received(address, address, uint256, bytes calldata) external pure returns (bytes4) {
+        return IERC721Receiver.onERC721Received.selector;
     }
 }
 

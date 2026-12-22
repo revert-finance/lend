@@ -44,8 +44,41 @@ contract AutoRangeHandler is Test {
     uint64 public minObservedSimpleRewardX64;
     uint256 public trackedProtocolFee0;
     uint256 public trackedProtocolFee1;
+    uint256 public refundViolations;
     uint256 public unexpectedSuccesses;
     uint256 public stakeFlipViolations;
+    uint256 public unexpectedReverts;
+    bytes4 public lastUnexpectedSelector;
+
+    function _selector(bytes memory err) internal pure returns (bytes4 sel) {
+        if (err.length < 4) return bytes4(0);
+        assembly ("memory-safe") {
+            sel := mload(add(err, 32))
+        }
+    }
+
+    function _recordIfUnexpected(bytes memory err, bool expected) internal {
+        if (!expected) {
+            unexpectedReverts++;
+            lastUnexpectedSelector = _selector(err);
+        }
+    }
+
+    function _isExpectedRangeRevert(bytes4 s) internal pure returns (bool) {
+        return s == Constants.NotConfigured.selector
+            || s == Constants.NotReady.selector
+            || s == VaultLib.NotReady.selector
+            || s == Constants.SameRange.selector
+            || s == Constants.SwapAmountTooLarge.selector
+            || s == Constants.Unauthorized.selector
+            || s == Constants.TransformFailed.selector
+            || s == Constants.CollateralFail.selector
+            || s == Constants.TWAPCheckFailed.selector
+            || s == Constants.SlippageError.selector
+            || s == Constants.NotEnoughReward.selector
+            || s == GaugeManager.InsidePenaltyWindow.selector
+            || s == CompoundOutcome.ExcessiveCompoundLeftover.selector;
+    }
 
     uint256 public rangeChangeCount;
     uint256 public autoCompoundCount;
@@ -187,9 +220,13 @@ contract AutoRangeHandler is Test {
         uint256 lastChangeBefore = automation.lastStakeChangeBlock(tid);
         uint256 penaltyEndBefore = stakedBefore ? gm.penaltyWindowEnd(tid) : 0;
 
-        uint256 bal0Before = weth.balanceOf(address(automation));
-        uint256 bal1Before = usdc.balanceOf(address(automation));
         uint256 nextIdBefore = npm.nextId();
+        (,,,,,, bool onlyFees,,,,,) = automation.positionConfigs(tid);
+        (,,,,,,,,,, uint128 owed0Before, uint128 owed1Before) = npm.positions(tid);
+        address realOwner = inVault ? vOwner : npm.ownerOf(tid);
+        uint256 owner0Before = weth.balanceOf(realOwner) + realOwner.balance;
+        uint256 owner1Before = usdc.balanceOf(realOwner);
+        npm.clearCallerAccounting(address(automation));
 
         AutoRangeAndCompound.ExecuteParams memory ep = AutoRangeAndCompound.ExecuteParams({
             tokenId: tid,
@@ -220,9 +257,13 @@ contract AutoRangeHandler is Test {
         IVault.StakeTarget target = IVault.StakeTarget(stakeTargetSeed % 3);
         vm.startPrank(operator);
         if (!inVault) {
-            try automation.execute(ep) { ok = true; } catch {}
+            try automation.execute(ep) { ok = true; } catch (bytes memory err) {
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+            }
         } else if (target == IVault.StakeTarget.Keep) {
-            try automation.executeWithVault(ep, address(vault)) { ok = true; } catch {}
+            try automation.executeWithVault(ep, address(vault)) { ok = true; } catch (bytes memory err) {
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+            }
         } else {
             IVault.RewardCompoundParams memory rp = IVault.RewardCompoundParams({
                 minAeroReward: 0,
@@ -231,15 +272,36 @@ contract AutoRangeHandler is Test {
                 stakeTarget: target,
                 force: true
             });
-            try automation.executeWithVaultAndRewardCompound(ep, address(vault), rp) { ok = true; } catch {}
+            try automation.executeWithVaultAndRewardCompound(ep, address(vault), rp) { ok = true; }
+            catch (bytes memory err) {
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+            }
         }
         vm.stopPrank();
 
         if (!ok) return;
 
-        // Track protocol fees accrued to AutoRangeAndCompound (exact conservation check!)
-        trackedProtocolFee0 += weth.balanceOf(address(automation)) - bal0Before;
-        trackedProtocolFee1 += usdc.balanceOf(address(automation)) - bal1Before;
+        // Derive expected protocol fees independently from configured reward rate and owed/minted amounts
+        // (never from automation's retained token balances!).
+        uint256 mintAdded0 = npm.lastMintAmount0(address(automation));
+        uint256 mintAdded1 = npm.lastMintAmount1(address(automation));
+        uint256 expectedFee0 = (onlyFees ? uint256(owed0Before) : mintAdded0) * ep.rewardX64 / Q64;
+        uint256 expectedFee1 = (onlyFees ? uint256(owed1Before) : mintAdded1) * ep.rewardX64 / Q64;
+        trackedProtocolFee0 += expectedFee0;
+        trackedProtocolFee1 += expectedFee1;
+
+        // When no swap and no GaugeManager reward compound ran, independently verify exact user refund
+        if (!doSwap && !stakedBefore) {
+            uint256 col0 = npm.lastCollectAmount0(address(automation));
+            uint256 col1 = npm.lastCollectAmount1(address(automation));
+            uint256 expectedRefund0 = col0 - mintAdded0 - expectedFee0;
+            uint256 expectedRefund1 = col1 - mintAdded1 - expectedFee1;
+            uint256 gotRefund0 = (weth.balanceOf(realOwner) + realOwner.balance) - owner0Before;
+            uint256 gotRefund1 = usdc.balanceOf(realOwner) - owner1Before;
+            if (gotRefund0 != expectedRefund0 || gotRefund1 != expectedRefund1) {
+                refundViolations++;
+            }
+        }
 
         uint256 newId = nextIdBefore;
         // Replace tid in liveTokenIds with newId, archive tid in replacedTokenIds
@@ -282,13 +344,20 @@ contract AutoRangeHandler is Test {
         uint256 lastChangeBefore = automation.lastStakeChangeBlock(tid);
         uint256 penaltyEndBefore = stakedBefore ? gm.penaltyWindowEnd(tid) : 0;
 
-        uint256 bal0Before = weth.balanceOf(address(automation));
-        uint256 bal1Before = usdc.balanceOf(address(automation));
+        uint64 rewX64 = automation.compoundRewardX64(tid);
+        address realOwner = inVault ? vOwner : npm.ownerOf(tid);
+        uint256 owner0Before = weth.balanceOf(realOwner) + realOwner.balance;
+        uint256 owner1Before = usdc.balanceOf(realOwner);
+        npm.clearCallerAccounting(address(automation));
+
+        (,,,,,,,,,, uint128 owed0, uint128 owed1) = npm.positions(tid);
+        uint256 maxSwapIn = swap0To1 ? uint256(owed0) : uint256(owed1);
+        uint256 boundedSwap = maxSwapIn == 0 ? 0 : bound(swapAmt, 0, maxSwapIn > 5_000 ? 5_000 : maxSwapIn);
 
         AutoRangeAndCompound.AutoCompoundParams memory acp = AutoRangeAndCompound.AutoCompoundParams({
             tokenId: tid,
             swap0To1: swap0To1,
-            amountIn: bound(swapAmt, 0, 5_000),
+            amountIn: boundedSwap,
             deadline: block.timestamp + 1 hours
         });
 
@@ -296,9 +365,14 @@ contract AutoRangeHandler is Test {
         IVault.StakeTarget target = IVault.StakeTarget(stakeTargetSeed % 3);
         vm.startPrank(operator);
         if (!inVault) {
-            try automation.autoCompound(acp, force) { ok = true; } catch {}
+            try automation.autoCompound(acp, force) { ok = true; } catch (bytes memory err) {
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+            }
         } else if (target == IVault.StakeTarget.Keep) {
-            try automation.autoCompoundWithVault(acp, address(vault), force) { ok = true; } catch {}
+            try automation.autoCompoundWithVault(acp, address(vault), force) { ok = true; }
+            catch (bytes memory err) {
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+            }
         } else {
             IVault.RewardCompoundParams memory rp = IVault.RewardCompoundParams({
                 minAeroReward: 0,
@@ -307,14 +381,35 @@ contract AutoRangeHandler is Test {
                 stakeTarget: target,
                 force: true
             });
-            try automation.autoCompoundWithVaultAndRewardCompound(acp, address(vault), rp) { ok = true; } catch {}
+            try automation.autoCompoundWithVaultAndRewardCompound(acp, address(vault), rp) { ok = true; }
+            catch (bytes memory err) {
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+            }
         }
         vm.stopPrank();
 
         if (!ok) return;
 
-        trackedProtocolFee0 += weth.balanceOf(address(automation)) - bal0Before;
-        trackedProtocolFee1 += usdc.balanceOf(address(automation)) - bal1Before;
+        // Derive expected protocol fees independently from compounded liquidity amounts and reward tier
+        uint256 added0 = npm.lastIncreaseAmount0(address(automation));
+        uint256 added1 = npm.lastIncreaseAmount1(address(automation));
+        uint256 expectedFee0 = added0 * rewX64 / Q64;
+        uint256 expectedFee1 = added1 * rewX64 / Q64;
+        trackedProtocolFee0 += expectedFee0;
+        trackedProtocolFee1 += expectedFee1;
+
+        // When no swap and no GaugeManager reward compound ran, independently verify exact user refund
+        if (acp.amountIn == 0 && !stakedBefore) {
+            uint256 col0 = npm.lastCollectAmount0(address(automation));
+            uint256 col1 = npm.lastCollectAmount1(address(automation));
+            uint256 expectedRefund0 = col0 - added0 - expectedFee0;
+            uint256 expectedRefund1 = col1 - added1 - expectedFee1;
+            uint256 gotRefund0 = (weth.balanceOf(realOwner) + realOwner.balance) - owner0Before;
+            uint256 gotRefund1 = usdc.balanceOf(realOwner) - owner1Before;
+            if (gotRefund0 != expectedRefund0 || gotRefund1 != expectedRefund1) {
+                refundViolations++;
+            }
+        }
         autoCompoundCount++;
 
         if (inVault && target != IVault.StakeTarget.Keep) {
@@ -614,10 +709,12 @@ contract AutoRangeAndCompoundInvariantTest is Test {
         assertEq(handler.stakeFlipViolations(), 0, "staking custody flip violated consent/cooldown/penalty!");
     }
 
-    /// 4. Exact token conservation: AutoRangeAndCompound only holds tracked protocol fees (zero stranded LP funds).
+    /// 4. Exact token conservation: AutoRangeAndCompound holds ONLY independently derived protocol fees,
+    ///    and user refunds match exact collected - compounded - protocolFee with zero stranded funds.
     function invariant_tokenConservationOnAutomator() public {
         assertEq(weth.balanceOf(address(automation)), handler.trackedProtocolFee0(), "weth conservation mismatch");
         assertEq(usdc.balanceOf(address(automation)), handler.trackedProtocolFee1(), "usdc conservation mismatch");
+        assertEq(handler.refundViolations(), 0, "user refund conservation mismatch");
     }
 
     /// 5. Vault & GaugeManager custody bijection holds across all live tokens, and transformedTokenId == 0 at rest.
@@ -642,5 +739,10 @@ contract AutoRangeAndCompoundInvariantTest is Test {
         assertEq(handler.unexpectedSuccesses(), 0, "unauthorized call or reward increase succeeded");
         assertEq(weth.balanceOf(attacker), 0, "attacker got weth");
         assertEq(usdc.balanceOf(attacker), 0, "attacker got usdc");
+    }
+
+    /// 7. No legitimate AutoRangeAndCompound handler ever hit an unexpected revert or Solidity panic.
+    function invariant_noUnexpectedReverts() public {
+        assertEq(handler.unexpectedReverts(), 0, "unexpected revert in AutoRangeHandler!");
     }
 }
