@@ -28,12 +28,13 @@ jobs:
       - name: Checkout repository (with submodules)
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           submodules: recursive
 
       - name: Notice if src/ changed without verification/ updates
         if: github.event_name == 'pull_request'
         run: |
-          git fetch origin "${{ github.base_ref }}" --depth=1
+          git fetch origin "${{ github.base_ref }}" 
           SRC_DIFF=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- src/)
           VER_DIFF=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- verification/)
           if [ -n "$SRC_DIFF" ] && [ -z "$VER_DIFF" ]; then
