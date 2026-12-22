@@ -1,0 +1,4 @@
+.lake/
+diff-test/out/
+diff-test/cache/
+diff-test/broadcast/
