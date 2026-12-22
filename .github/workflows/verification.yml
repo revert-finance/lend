@@ -34,7 +34,7 @@ jobs:
       - name: Notice if src/ changed without verification/ updates
         if: github.event_name == 'pull_request'
         run: |
-          git fetch origin "${{ github.base_ref }}" 
+          git fetch origin "${{ github.base_ref }}"
           SRC_DIFF=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- src/)
           VER_DIFF=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- verification/)
           if [ -n "$SRC_DIFF" ] && [ -z "$VER_DIFF" ]; then
@@ -59,14 +59,27 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "$(cat verification/lean-toolchain)"
 
-      - name: Build Lean 4 proofs & differential CLI (verify 0 sorrys)
+      - name: Build Lean 4 proofs & verify zero sorryAx via kernel axioms
         working-directory: verification
         run: |
           lake build
-          if grep -rn --include="*.lean" -E '\bsorry\b|\badmit\b' V3Vault/ V3Vault.lean Main.lean; then
-            echo "ERROR: found sorry/admit in Lean proofs"
-            exit 1
-          fi
+          lake env lean --stdin <<'LEAN'
+          import Lean
+          import V3Vault
+          open Lean in
+          #eval show CoreM Unit from do
+            let env ← getEnv
+            let names := env.constants.fold (init := (#[] : Array Name)) fun acc n _ =>
+              if n.getRoot == `V3Vault then acc.push n else acc
+            let mut bad : Array Name := #[]
+            for n in names do
+              let axioms ← CollectAxioms.collect n
+              if axioms.contains ``sorryAx then
+                bad := bad.push n
+            if !bad.isEmpty then
+              throwError m!"Declarations using sorryAx: {bad}"
+            IO.println s!"Verified {names.size} V3Vault declarations: 0 sorryAx"
+          LEAN
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
