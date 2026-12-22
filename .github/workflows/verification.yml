@@ -73,7 +73,7 @@ jobs:
               if n.getRoot == `V3Vault then acc.push n else acc
             let mut bad : Array Name := #[]
             for n in names do
-              let axioms ← CollectAxioms.collect n
+              let axioms ← collectAxioms n
               if axioms.contains ``sorryAx then
                 bad := bad.push n
             if !bad.isEmpty then
