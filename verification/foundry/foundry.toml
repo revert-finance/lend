@@ -1,0 +1,23 @@
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["../../lib"]
+allow_paths = ["../.."]
+optimizer = true
+optimizer_runs = 200
+solc = "0.8.24"
+ffi = true
+fuzz = { runs = 64 }
+invariant = { runs = 256, depth = 100, fail_on_revert = false }
+
+remappings = [
+  "lend/=../../src/",
+  "forge-std/=../../lib/forge-std/src/",
+  "@openzeppelin/=../../lib/openzeppelin-contracts/",
+  "@uniswap/v3-core/=../../lib/v3-core/",
+  "@uniswap/v3-periphery/=../../lib/v3-periphery/",
+  "v3-core/=../../lib/v3-core/contracts/",
+  "v3-periphery/=../../lib/v3-periphery/contracts/",
+  "permit2/=../../lib/permit2/src/",
+]

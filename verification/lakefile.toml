@@ -1,0 +1,10 @@
+name = "v3vault"
+version = "0.1.0"
+defaultTargets = ["V3Vault", "v3vault-cli"]
+
+[[lean_lib]]
+name = "V3Vault"
+
+[[lean_exe]]
+name = "v3vault-cli"
+root = "Main"
