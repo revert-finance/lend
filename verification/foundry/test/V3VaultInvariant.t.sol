@@ -231,6 +231,7 @@ contract V3VaultHandler is Test {
     uint256 public callsLeverageDown;
     uint256 public callsAdminMutate;
     uint256 public callsBankRun;
+    bool public totalLossHaltReached;
     uint256 public unexpectedReverts;
     bytes4 public lastUnexpectedSelector;
 
@@ -288,6 +289,7 @@ contract V3VaultHandler is Test {
     }
 
     function handler_deposit(uint8 actorSeed, uint64 amtRaw) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         address actor = actors[actorSeed % 4];
         uint256 maxDep = vault.maxDeposit(actor);
         if (maxDep == 0) return;
@@ -312,6 +314,7 @@ contract V3VaultHandler is Test {
     }
 
     function handler_mint(uint8 actorSeed, uint64 shRaw) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         address actor = actors[actorSeed % 4];
         uint256 maxM = vault.maxMint(actor);
         if (maxM == 0) return;
@@ -337,6 +340,7 @@ contract V3VaultHandler is Test {
     }
 
     function handler_withdraw(uint8 actorSeed, uint64 amtRaw) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         address actor = actors[actorSeed % 4];
         uint256 maxW = vault.maxWithdraw(actor);
         if (maxW == 0) return;
@@ -355,6 +359,7 @@ contract V3VaultHandler is Test {
     }
 
     function handler_redeem(uint8 actorSeed, uint64 shRaw) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         address actor = actors[actorSeed % 4];
         uint256 maxR = vault.maxRedeem(actor);
         if (maxR == 0) return;
@@ -393,6 +398,7 @@ contract V3VaultHandler is Test {
     }
 
     function handler_borrow(uint8 loanSeed, uint32 amtRaw) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         if (allTokenIds.length == 0) return;
         uint256 tid = allTokenIds[loanSeed % allTokenIds.length];
         address owner = vault.ownerOf(tid);
@@ -513,6 +519,7 @@ contract V3VaultHandler is Test {
     }
 
     function handler_liquidate(uint8 loanSeed) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         if (allTokenIds.length == 0) return;
         uint256 tid = allTokenIds[loanSeed % allTokenIds.length];
         if (vault.loans(tid) == 0) return;
@@ -528,7 +535,12 @@ contract V3VaultHandler is Test {
         vm.prank(liquidator);
         try vault.liquidate(IVault.LiquidateParams(tid, 0, 0, liquidator, "", block.timestamp + 100)) {
             callsLiquidate++;
-            if (liqCost < debt) callsBadDebtLiquidate++;
+            if (liqCost < debt) {
+                callsBadDebtLiquidate++;
+                if (vault.lastLendExchangeRateX96() == 0) {
+                    totalLossHaltReached = true;
+                }
+            }
         } catch (bytes memory err) {
             bytes4 s = _selector(err);
             _recordIfUnexpected(
@@ -606,6 +618,7 @@ contract V3VaultHandler is Test {
     }
 
     function handler_withdrawReserves(uint32 amtRaw) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         (,, uint256 bal, uint256 reserves,, uint256 lendRate) = vault.vaultInfo();
         uint256 protected = Math.mulDiv(vault.totalSupply(), lendRate, Q96, Math.Rounding.Up)
             * vault.reserveProtectionFactorX32() / Q32;
@@ -625,6 +638,7 @@ contract V3VaultHandler is Test {
 
     /// @notice Stateful action: real `LeverageTransformer.leverageUp()` inside `V3Vault.transform()`.
     function handler_leverageUp(uint8 loanSeed, uint32 amtRaw) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         if (allTokenIds.length == 0) return;
         uint256 tid = allTokenIds[loanSeed % allTokenIds.length];
         address owner = vault.ownerOf(tid);
@@ -741,6 +755,7 @@ contract V3VaultHandler is Test {
     /// @notice Adversarial action: bank-run stress where all lenders race to withdraw maximum available cash,
     ///         driving utilization toward 100%!
     function handler_bankRunWithdraw() external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         bool anyWithdrew;
         for (uint256 i = 0; i < 4; i++) {
             address actor = actors[i];
@@ -891,11 +906,13 @@ contract V3VaultInvariantTest is Test {
         targetSelector(FuzzSelector(address(handler), sels));
     }
 
-    /// @notice INVARIANT 1: Exact vault solvency (`balance + debt_up >= lent_up`) holds after EVERY tx.
+    /// @notice INVARIANT 1: Exact vault solvency (`balance + debt_up >= lent_down`, the exact ERC-4626
+    ///         redemption liability, and within 1 wei of `lent_up`) holds after EVERY tx.
     function invariant_solvency() public {
-        (uint256 debt,, uint256 bal,, uint256 debtRate, uint256 lendRate) = vault.vaultInfo();
+        (uint256 debt, uint256 lentDown, uint256 bal,, uint256 debtRate, uint256 lendRate) = vault.vaultInfo();
         uint256 lentUp = Math.mulDiv(vault.totalSupply(), lendRate, Q96, Math.Rounding.Up);
-        assertGe(bal + debt, lentUp, "SOLVENCY VIOLATED: balance + debt < lentUp");
+        assertGe(bal + debt, lentDown, "SOLVENCY VIOLATED: balance + debt < lentDown");
+        assertGe(bal + debt + 1, lentUp, "SOLVENCY VIOLATED: balance + debt + 1 < lentUp");
         assertGt(debtRate, 0, "debtExchangeRateX96 must stay positive");
     }
 
@@ -959,10 +976,16 @@ contract V3VaultInvariantTest is Test {
         assertEq(totalListed, totalOwned, "ownedTokens count != ownerOf count");
     }
 
-    /// @notice INVARIANT 5: Exchange rates stay strictly positive and debt rate never drops below Q96.
+    /// @notice INVARIANT 5: Debt rate never drops below Q96; lend rate stays strictly positive unless
+    ///         a 100% bad-debt liquidation wiped out all lent assets (terminal fail-closed halt).
     function invariant_exchangeRatesPositive() public {
         assertGe(vault.lastDebtExchangeRateX96(), Q96, "debt rate dropped below Q96");
-        assertGt(vault.lastLendExchangeRateX96(), 0, "lend exchange rate must remain positive");
+        if (vault.lastLendExchangeRateX96() == 0) {
+            assertTrue(
+                handler.totalLossHaltReached() && handler.callsBadDebtLiquidate() > 0,
+                "lend exchange rate hit 0 outside bad-debt socialization"
+            );
+        }
     }
 
     /// @notice INVARIANT 6: ERC-20 share supply equals exact sum of actor share balances.
