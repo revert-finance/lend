@@ -64,20 +64,30 @@ contract AutoRangeHandler is Test {
         }
     }
 
-    function _isExpectedRangeRevert(bytes4 s) internal pure returns (bool) {
+    function _isExpectedRangeRevert(bytes4 s, bool allowTransformFailed) internal pure returns (bool) {
         return s == Constants.NotConfigured.selector
             || s == Constants.NotReady.selector
             || s == VaultLib.NotReady.selector
             || s == Constants.SameRange.selector
             || s == Constants.SwapAmountTooLarge.selector
             || s == Constants.Unauthorized.selector
-            || s == Constants.TransformFailed.selector
+            || (allowTransformFailed && s == Constants.TransformFailed.selector)
             || s == Constants.CollateralFail.selector
             || s == Constants.TWAPCheckFailed.selector
             || s == Constants.SlippageError.selector
             || s == Constants.NotEnoughReward.selector
             || s == GaugeManager.InsidePenaltyWindow.selector
             || s == CompoundOutcome.ExcessiveCompoundLeftover.selector;
+    }
+
+    function _rangeCallbackMayRevert(uint256 tid, bool doSwap) internal view returns (bool) {
+        (,, int32 ltd, int32 utd,,,,,,,,) = automation.positionConfigs(tid);
+        if (ltd == utd) return true; // NotConfigured inside execute()
+        if (doSwap) return true; // SwapAmountTooLarge / SlippageError inside execute()
+        (,,,,, int24 tickLower, int24 tickUpper,,,,,) = npm.positions(tid);
+        int24 curTick = mainPool.currentTick();
+        int24 baseTick = curTick - (((curTick % 60) + 60) % 60);
+        return baseTick + ltd == tickLower && baseTick + utd == tickUpper; // SameRange inside execute()
     }
 
     uint256 public rangeChangeCount;
@@ -254,15 +264,16 @@ contract AutoRangeHandler is Test {
         });
 
         bool ok;
+        bool allowTransformFail = _rangeCallbackMayRevert(tid, doSwap);
         IVault.StakeTarget target = IVault.StakeTarget(stakeTargetSeed % 3);
         vm.startPrank(operator);
         if (!inVault) {
             try automation.execute(ep) { ok = true; } catch (bytes memory err) {
-                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err), false));
             }
         } else if (target == IVault.StakeTarget.Keep) {
             try automation.executeWithVault(ep, address(vault)) { ok = true; } catch (bytes memory err) {
-                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err), allowTransformFail));
             }
         } else {
             IVault.RewardCompoundParams memory rp = IVault.RewardCompoundParams({
@@ -274,7 +285,7 @@ contract AutoRangeHandler is Test {
             });
             try automation.executeWithVaultAndRewardCompound(ep, address(vault), rp) { ok = true; }
             catch (bytes memory err) {
-                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err), allowTransformFail));
             }
         }
         vm.stopPrank();
@@ -362,18 +373,22 @@ contract AutoRangeHandler is Test {
         });
 
         bool ok;
+        (,,,,,,, bool cfgAutoCompound,,,,) = automation.positionConfigs(tid);
         IVault.StakeTarget target = IVault.StakeTarget(stakeTargetSeed % 3);
         vm.startPrank(operator);
         if (!inVault) {
             try automation.autoCompound(acp, force) { ok = true; } catch (bytes memory err) {
-                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err), false));
             }
         } else if (target == IVault.StakeTarget.Keep) {
+            bool allowTransformFail = !cfgAutoCompound || !force;
             try automation.autoCompoundWithVault(acp, address(vault), force) { ok = true; }
             catch (bytes memory err) {
-                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err), allowTransformFail));
             }
         } else {
+            bool changes = stakedBefore != (target == IVault.StakeTarget.Staked);
+            bool allowTransformFail = !changes && !cfgAutoCompound;
             IVault.RewardCompoundParams memory rp = IVault.RewardCompoundParams({
                 minAeroReward: 0,
                 aeroSplitBps: 5000,
@@ -383,7 +398,7 @@ contract AutoRangeHandler is Test {
             });
             try automation.autoCompoundWithVaultAndRewardCompound(acp, address(vault), rp) { ok = true; }
             catch (bytes memory err) {
-                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err)));
+                _recordIfUnexpected(err, _isExpectedRangeRevert(_selector(err), allowTransformFail));
             }
         }
         vm.stopPrank();
@@ -744,5 +759,31 @@ contract AutoRangeAndCompoundInvariantTest is Test {
     /// 7. No legitimate AutoRangeAndCompound handler ever hit an unexpected revert or Solidity panic.
     function invariant_noUnexpectedReverts() public {
         assertEq(handler.unexpectedReverts(), 0, "unexpected revert in AutoRangeHandler!");
+    }
+
+    /// @notice Deterministic known-valid vaulted AutoRangeAndCompound flow verifying range replacement,
+    ///         fee autocompounding, and stake custody flip succeed without any swallowed callback failure.
+    function test_autoRange_knownValidVaultFlow_succeeds() public {
+        // 1. Mint vaulted position with rangeActive=true, autoCompound=true, stakeOptIn=true, initiallyStake=false
+        handler.handler_mintAndConfigure(0, true, true, true, false, false, true, false);
+        handler.handler_accrueFeesAndRewards(0, 20_000, 20_000, 0);
+
+        // 2. Plain vaulted autocompound (force=true) MUST succeed
+        handler.handler_autoCompound(0, true, 0, true, 0); // StakeTarget.Keep
+        assertEq(handler.autoCompoundCount(), 1, "plain vaulted autocompound failed");
+
+        // 3. Vaulted autocompound + stake flip (Unstaked -> Staked) MUST succeed
+        handler.handler_accrueFeesAndRewards(0, 10_000, 10_000, 0);
+        handler.handler_warpAndRoll(20, 600);
+        handler.handler_autoCompound(0, true, 0, true, 1); // StakeTarget.Staked
+        assertEq(handler.autoCompoundCount(), 2, "stake-flip autocompound failed");
+        assertEq(handler.stakeFlipCount(), 1, "stake flip did not occur");
+
+        // 4. Move tick out of range [-600, 600] -> -1800, advance past penalty window, and range-change in vault
+        handler.handler_moveTick(0); // tick = -1800
+        handler.handler_warpAndRoll(20, 600);
+        handler.handler_executeRangeChange(0, 0, 0, false); // StakeTarget.Keep, no swap
+        assertEq(handler.rangeChangeCount(), 1, "vaulted range change failed");
+        assertEq(handler.unexpectedReverts(), 0, "unexpected revert in known-valid AutoRange flow");
     }
 }

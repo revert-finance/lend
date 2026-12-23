@@ -254,13 +254,13 @@ contract PoolsideHandler is Test {
                 stakeFlipCount++;
             } catch (bytes memory err) {
                 bytes4 s = _selector(err);
+                // With rp.force = true and Poolside's autoCompound = true, callback failure is never expected.
                 _recordIfUnexpected(
                     err,
                     s == Constants.Unauthorized.selector
                         || s == Constants.NotReady.selector
                         || s == Constants.NotConfigured.selector
                         || s == Constants.NotEnoughReward.selector
-                        || s == Constants.TransformFailed.selector
                         || s == Constants.CollateralFail.selector
                         || s == GaugeManager.InsidePenaltyWindow.selector
                         || s == CompoundOutcome.ExcessiveCompoundLeftover.selector
@@ -271,12 +271,14 @@ contract PoolsideHandler is Test {
                 autoCompoundCount++;
             } catch (bytes memory err) {
                 bytes4 s = _selector(err);
+                // When force == false, CompoundOutcome.check inside the vault callback may revert -> TransformFailed.
+                // When force == true, callback failure is never expected.
                 _recordIfUnexpected(
                     err,
                     s == Constants.NotReady.selector
                         || s == Constants.NotConfigured.selector
                         || s == Constants.NotEnoughReward.selector
-                        || s == Constants.TransformFailed.selector
+                        || (!force && s == Constants.TransformFailed.selector)
                         || s == CompoundOutcome.ExcessiveCompoundLeftover.selector
                 );
             }
@@ -737,5 +739,35 @@ contract PoolsideInvariantTest is Test {
     /// 7. No legitimate Poolside handler ever hit an unexpected revert or Solidity panic.
     function invariant_poolsideNoUnexpectedReverts() public {
         assertEq(handler.unexpectedReverts(), 0, "unexpected revert in PoolsideHandler!");
+    }
+
+    /// @notice Deterministic known-valid Poolside lifecycle test ensuring vaulted autocompound, stake flip,
+    ///         reward claim, auto-exit, and NFT claim all succeed without any swallowed callback failure.
+    function test_poolside_knownValidLifecycle_succeeds() public {
+        // 1. Create staked Poolside position
+        handler.handler_createPosition(0, 200_000, 200_000, true, false);
+        assertEq(handler.createdCount(), 1);
+        uint256 tid = handler.createdTokenIds(0);
+
+        // 2. Accrue equal LP fees and AERO rewards, advance past penalty window & cooldown
+        handler.handler_accrueFeesAndRewards(0, 10_000, 10_000, 5_000, false);
+        handler.handler_warpAndRoll(20, 600);
+
+        // 3. Plain vaulted autocompound (force = true) MUST succeed
+        handler.handler_operatorAutoCompound(0, false, true);
+        assertEq(handler.autoCompoundCount(), 1, "plain vaulted autocompound failed");
+
+        // 4. Vaulted autocompound + stake flip (Staked -> Unstaked) MUST succeed
+        handler.handler_accrueFeesAndRewards(0, 5_000, 5_000, 2_000, false);
+        handler.handler_warpAndRoll(20, 600);
+        handler.handler_operatorAutoCompound(0, true, true);
+        assertEq(handler.stakeFlipCount(), 1, "stake custody flip failed");
+        assertEq(gm.tokenIdToGauge(tid), address(0), "expected unstaked after flip");
+
+        // 5. Move tick past AutoExit trigger and execute automated exit
+        handler.handler_moveTick(0); // tick = -1500 < -1200 trigger
+        handler.handler_executeAutoExit(0, true);
+        assertEq(handler.autoExitCount(), 1, "executeAutoExit failed");
+        assertEq(handler.unexpectedReverts(), 0, "unexpected revert in known-valid Poolside flow");
     }
 }
