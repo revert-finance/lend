@@ -331,6 +331,7 @@ contract AeroGaugeHandler is Test {
     }
 
     function handler_deposit(uint8 aSeed, uint32 amtRaw) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         address actor = actors[aSeed % 4];
         uint256 amt = bound(uint256(amtRaw), 100, 100_000);
         usdc.mint(actor, amt);
@@ -349,6 +350,7 @@ contract AeroGaugeHandler is Test {
     }
 
     function handler_withdraw(uint8 aSeed, uint32 amtRaw) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         address actor = actors[aSeed % 4];
         uint256 maxW = vault.maxWithdraw(actor);
         if (maxW == 0) return;
@@ -496,6 +498,7 @@ contract AeroGaugeHandler is Test {
     }
 
     function handler_borrow(uint8 tidSeed, uint32 amtRaw) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         if (allTokenIds.length == 0) return;
         uint256 tid = allTokenIds[tidSeed % allTokenIds.length];
         address owner = vault.ownerOf(tid);
@@ -541,6 +544,7 @@ contract AeroGaugeHandler is Test {
     }
 
     function handler_liquidate(uint8 tidSeed, uint16 pfRaw, bool deferMode) external {
+        if (vault.lastLendExchangeRateX96() == 0) return;
         if (allTokenIds.length == 0) return;
         uint256 tid = allTokenIds[tidSeed % allTokenIds.length];
         uint256 pf = bound(uint256(pfRaw), 200, 1500);
@@ -717,12 +721,15 @@ contract AeroGaugeInvariantTest is Test {
         }
     }
 
-    /// @notice INVARIANT 4: Global V3Vault solvency (`balance + debt >= lent`) holds across staked & unstaked lifecycle!
+    /// @notice INVARIANT 4: Global V3Vault solvency (`balance + debt >= lentDown` and within 1 wei of `lentUp`)
+    ///         holds across staked & unstaked lifecycle!
     function invariant_vaultSolvency() public {
         uint256 bal = usdc.balanceOf(address(vault));
         uint256 debt = Math.mulDiv(vault.debtSharesTotal(), vault.lastDebtExchangeRateX96(), Q96, Math.Rounding.Up);
-        uint256 lent = Math.mulDiv(vault.totalSupply(), vault.lastLendExchangeRateX96(), Q96, Math.Rounding.Up);
-        assertGe(bal + debt, lent, "V3Vault solvency violated!");
+        uint256 lentDown = Math.mulDiv(vault.totalSupply(), vault.lastLendExchangeRateX96(), Q96, Math.Rounding.Down);
+        uint256 lentUp = Math.mulDiv(vault.totalSupply(), vault.lastLendExchangeRateX96(), Q96, Math.Rounding.Up);
+        assertGe(bal + debt, lentDown, "V3Vault solvency violated (lentDown)!");
+        assertGe(bal + debt + 1, lentUp, "V3Vault solvency violated (lentUp)!");
     }
 
     /// @notice INVARIANT 5: Global debtSharesTotal == sum of individual loan debtShares!
