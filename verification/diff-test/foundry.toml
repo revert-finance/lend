@@ -12,7 +12,7 @@ solc = "0.8.24"
 auto_detect_remappings = false
 ffi = true
 fuzz = { runs = 256 }
-invariant = { runs = 256, depth = 100, fail_on_revert = false }
+invariant = { runs = 256, depth = 100, fail_on_revert = true }
 
 remappings = [
   "aero-lend/=../../src/",
