@@ -1,0 +1,10 @@
+name = "aero-lend-lean"
+version = "0.1.0"
+defaultTargets = ["AeroLend", "aero-lend-cli"]
+
+[[lean_lib]]
+name = "AeroLend"
+
+[[lean_exe]]
+name = "aero-lend-cli"
+root = "Main"
