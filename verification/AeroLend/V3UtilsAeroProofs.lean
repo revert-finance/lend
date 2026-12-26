@@ -716,10 +716,13 @@ structure RouterSwapState where
   zeroxAllow : Nat
   deriving Repr, DecidableEq
 
-/-- Exact balance/allowance model of `Swapper._routerSwap` (`Swapper.sol:74-120`) for non-FoT ERC20s.
-    - UniversalRouter path transfers `amountIn` out and receives `refundIn ≤ amountIn` back.
-    - 0x AllowanceHolder path increases allowance by `amountIn`, spends `pulledIn ≤ amountIn`,
-      and unconditionally resets allowance to `0` (`safeApprove(..., 0)`). -/
+/-- Exact balance/allowance model of `Swapper._routerSwap` (`Swapper.sol:74-120`) for non-FoT ERC20s:
+    - UniversalRouter path (`isUR = true`) transfers `amountIn` out (`st.balIn ≥ amountIn`) and may
+      receive a refund back, so ERC-20 transfer semantics cap net spend at `amountIn`.
+    - 0x AllowanceHolder path (`isUR = false`) calls `safeIncreaseAllowance(..., amountIn)`, giving
+      an effective ERC-20 allowance of `st.zeroxAllow + amountIn` (so 0x can pull up to
+      `min (st.zeroxAllow + amountIn) st.balIn`), then unconditionally resets `zeroxAllow` to `0`
+      via `safeApprove(..., 0)`. -/
 def routerSwapStep
     (st : RouterSwapState)
     (tokenIn tokenOut amountIn amountOutMin : Nat)
@@ -730,38 +733,40 @@ def routerSwapStep
     .ok (st, 0, 0)
   else if !routerOk then
     .error "SwapFailed"
-  else if spentIn > amountIn || spentIn > st.balIn then
-    .error "underflow"
-  else if receivedOut < amountOutMin then
-    .error "SlippageError"
   else
-    let nextAllow := if isUR then st.zeroxAllow else 0
-    let st' : RouterSwapState := {
-      balIn := st.balIn - spentIn
-      balOut := st.balOut + receivedOut
-      zeroxAllow := nextAllow
-    }
-    .ok (st', spentIn, receivedOut)
+    let maxSpend := if isUR then amountIn else st.zeroxAllow + amountIn
+    if spentIn > maxSpend || spentIn > st.balIn then
+      .error "ERC20InsufficientAllowanceOrBalance"
+    else if receivedOut < amountOutMin then
+      .error "SlippageError"
+    else
+      let nextAllow := if isUR then st.zeroxAllow else 0
+      let st' : RouterSwapState := {
+        balIn := st.balIn - spentIn
+        balOut := st.balOut + receivedOut
+        zeroxAllow := nextAllow
+      }
+      .ok (st', spentIn, receivedOut)
 
 /-- THEOREM (`Swapper.sol:74-120`):
-    Whenever `routerSwapStep` succeeds on an active swap (`amountIn > 0`, non-empty `swapData`,
-    non-zero tokens):
-      1. `amountInDelta ≤ amountIn` (router cannot overspend `amountIn`)
+    For ANY initial `st.zeroxAllow`, whenever `routerSwapStep` succeeds on an active swap:
+      1. `amountInDelta ≤ (if isUR then amountIn else st.zeroxAllow + amountIn)` (derived directly
+         from ERC-20 transfer / allowance semantics, with no synthetic guard)
       2. `amountOutDelta ≥ amountOutMin` (slippage check holds)
       3. Exact balance delta: `st'.balIn + amountInDelta = st.balIn` and `st'.balOut = st.balOut + amountOutDelta`
-      4. On the 0x AllowanceHolder path (`isUR = false`), lingering allowance is strictly `0`. -/
-theorem routerSwap_bounded_spend_slippage_and_zero_allow
+      4. On the 0x AllowanceHolder path (`isUR = false`), post-call allowance is strictly `0`. -/
+theorem routerSwap_spend_slippage_and_zero_allow
     (st st' : RouterSwapState)
     (tokenIn tokenOut amountIn amountOutMin spentIn receivedOut inDelta outDelta : Nat)
     (isUR routerOk : Bool)
     (hpos : 0 < amountIn) (htin : tokenIn ≠ 0) (htout : tokenOut ≠ 0)
     (hok : routerSwapStep st tokenIn tokenOut amountIn amountOutMin true isUR routerOk spentIn receivedOut =
       .ok (st', inDelta, outDelta)) :
-    inDelta ≤ amountIn ∧
+    inDelta ≤ (if isUR then amountIn else st.zeroxAllow + amountIn) ∧
     outDelta ≥ amountOutMin ∧
     st'.balIn + inDelta = st.balIn ∧
     st'.balOut = st.balOut + outDelta ∧
-    (isUR = false → st'.zeroxAllow = 0) := by
+    st'.zeroxAllow = (if isUR then st.zeroxAllow else 0) := by
   unfold routerSwapStep at hok
   have hba : (amountIn == 0) = false := beq_false_of_ne (by omega)
   have hbi : (tokenIn == 0) = false := beq_false_of_ne htin
@@ -770,21 +775,55 @@ theorem routerSwap_bounded_spend_slippage_and_zero_allow
   cases routerOk
   · simp at hok
   · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-    split at hok
-    · cases hok
+    cases isUR <;> simp only [Bool.false_eq_true, ↓reduceIte] at hok ⊢
     · split at hok
       · cases hok
-      · rename_i hnb hns
-        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hnb
-        injection hok with hp
-        have hst : st' = { balIn := st.balIn - spentIn, balOut := st.balOut + receivedOut,
-                           zeroxAllow := if isUR then st.zeroxAllow else 0 } := by
-          cases hp; rfl
-        have hdi : inDelta = spentIn := by cases hp; rfl
-        have hdo : outDelta = receivedOut := by cases hp; rfl
-        subst hst; subst hdi; subst hdo
-        dsimp only
-        refine ⟨by omega, by omega, by omega, rfl, ?_⟩
-        intro his; subst his; rfl
+      · split at hok
+        · cases hok
+        · rename_i hnb hns
+          simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hnb
+          injection hok with hp
+          have hst : st' = { balIn := st.balIn - spentIn, balOut := st.balOut + receivedOut,
+                             zeroxAllow := 0 } := by cases hp; rfl
+          have hdi : inDelta = spentIn := by cases hp; rfl
+          have hdo : outDelta = receivedOut := by cases hp; rfl
+          subst hst; subst hdi; subst hdo; dsimp only
+          exact ⟨by omega, by omega, by omega, rfl, rfl⟩
+    · split at hok
+      · cases hok
+      · split at hok
+        · cases hok
+        · rename_i hnb hns
+          simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hnb
+          injection hok with hp
+          have hst : st' = { balIn := st.balIn - spentIn, balOut := st.balOut + receivedOut,
+                             zeroxAllow := st.zeroxAllow } := by cases hp; rfl
+          have hdi : inDelta = spentIn := by cases hp; rfl
+          have hdo : outDelta = receivedOut := by cases hp; rfl
+          subst hst; subst hdi; subst hdo; dsimp only
+          exact ⟨by omega, by omega, by omega, rfl, rfl⟩
+
+/-- COROLLARY (`Swapper.sol:74-120`, inductive zero-allowance invariant):
+    Under the explicit precondition `st.zeroxAllow = 0` (true on fresh deployment and preserved by
+    every swap), ANY active `routerSwapStep` (UniversalRouter or 0x) satisfies the tighter bound
+    `inDelta ≤ amountIn` AND preserves `st'.zeroxAllow = 0` for all subsequent swaps! -/
+theorem routerSwap_zero_initial_allow_bounds_spend
+    (st st' : RouterSwapState)
+    (tokenIn tokenOut amountIn amountOutMin spentIn receivedOut inDelta outDelta : Nat)
+    (isUR routerOk : Bool)
+    (hpos : 0 < amountIn) (htin : tokenIn ≠ 0) (htout : tokenOut ≠ 0)
+    (hallow0 : st.zeroxAllow = 0)
+    (hok : routerSwapStep st tokenIn tokenOut amountIn amountOutMin true isUR routerOk spentIn receivedOut =
+      .ok (st', inDelta, outDelta)) :
+    inDelta ≤ amountIn ∧
+    outDelta ≥ amountOutMin ∧
+    st'.balIn + inDelta = st.balIn ∧
+    st'.balOut = st.balOut + outDelta ∧
+    st'.zeroxAllow = 0 := by
+  have h := routerSwap_spend_slippage_and_zero_allow st st' tokenIn tokenOut amountIn amountOutMin
+    spentIn receivedOut inDelta outDelta isUR routerOk hpos htin htout hok
+  cases isUR <;> simp only [Bool.false_eq_true, ↓reduceIte, hallow0, Nat.zero_add] at h
+  · exact h
+  · exact h
 
 end AeroLend
