@@ -3,3 +3,5 @@ import AeroLend.GaugeManagerProofs
 import AeroLend.VaultAeroProofs
 import AeroLend.AutoRangeAndPoolsideProofs
 import AeroLend.OracleAndSwapperAeroProofs
+import AeroLend.PoolsideDeepProofs
+import AeroLend.V3UtilsAeroProofs
